@@ -1,8 +1,8 @@
 // Relogio-BT: firmware so-Bluetooth para o relogio SDC2 (ESP32-C2, ST7789 240x240).
 //
 // O Wi-Fi nunca e ligado. O relogio anuncia "Relogio-BT" por Bluetooth Low Energy e so aceita comandos de um computador
-// pareado com senha (LE Secure Connections, MITM: o relogio mostra 6 digitos, o PC digita). Tudo vem do PC: a hora, as
-// mensagens, o brilho, o comando de volta ao firmware de fabrica.
+// pareado com senha (LE Secure Connections, MITM: o relogio mostra 6 digitos, o PC digita). O app do PC manda a hora,
+// cartoes, mensagens, animacoes e atualizacoes deste firmware (escritas no outro slot, com o periodo de teste valendo).
 //
 // A rede de seguranca e a do sdc2-desk-clock (safety_core.c, sem mudancas), na mesma ordem do main.c de la:
 //   1. contador de travamentos: 3 reinicios que nao sejam liga/desliga seguidos -> firmware de fabrica
@@ -13,6 +13,7 @@
 // O bootloader deste relogio nunca volta sozinho (otadata UNDEFINED): um travamento antes do passo 1 seria um tijolo.
 // newlib "nano" printf: nada de formatos 64 bits ou float neste arquivo.
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -22,6 +23,7 @@
 #include "esp_timer.h"
 #include "esp_random.h"
 #include "esp_ota_ops.h"
+#include "esp_partition.h"
 #include "esp_app_desc.h"
 #include "esp_heap_caps.h"
 #include "nvs_flash.h"
@@ -43,14 +45,16 @@
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 #include "safety_core.h"
-#include "font8x8.h"
+#include "ui.h"
+#include "mascote.h"
 
 void ble_store_config_init(void);
 
-#define VER            "0.1"
+#define VER            "0.4"
 #define DEV_NAME       "Relogio-BT"
 #define PAIR_WINDOW_S  180      // pareamento novo so com nenhum PC pareado ou nos primeiros 3 minutos depois de ligar
-#define TEXT_MAX       200
+#define TEXT_MAX       UI_TEXT_MAX
+#define WRITE_MAX      300      // maior escrita aceita (um cartao completo)
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Rede de seguranca (mesma logica do sdc2-desk-clock)
@@ -122,9 +126,16 @@ static volatile int s_ble_err;          // 0 = ok
 static volatile int s_bonds;
 static volatile uint32_t s_passkey;
 static volatile uint8_t s_bright = 60;  // %
+static volatile uint8_t s_rot = 8;      // segundos por tela (o relogio fica o dobro)
+static ui_card_t s_cards[UI_CARDS];
 static int64_t s_epoch_at_set, s_us_at_set;
 static int16_t s_tz_min;
 static char s_text[TEXT_MAX + 1];
+static ui_notif_t s_notif;
+static ui_music_t s_music;
+static ui_weather_t s_weather;
+static volatile int64_t s_notif_until;   // mostra a notificacao ate este instante (esp_timer, us)
+#define NOTIF_US (10 * 1000000LL)
 static uint16_t s_conn = BLE_HS_CONN_HANDLE_NONE;
 static uint8_t s_own_addr_type;
 
@@ -139,10 +150,167 @@ static bool pair_window_open(void)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Tela (ST7789 240x240, inicializacao igual a do estagio 1 do sdc2-desk-clock, provada no aparelho)
+// Configuracao salva, animacoes e area de dados.
+//
+// Animacoes podem vir de 3 lugares: as embutidas (mascote "Bit", na flash do programa), a enviada pelo app para a RAM
+// (some ao desligar) e as gravadas na particao de dados "spiffs" (8 posicoes de 256 KB). A particao de dados e a mesma
+// onde o firmware de fabrica guarda as fotos dele, entao ela so e usada depois que os DOIS slots de programa sao este
+// firmware (comando "substituir-fabrica" ou uma atualizacao pelo app): enquanto o de fabrica existir, nada nela e tocado.
 
-#define LCD_W      240
-#define LCD_H      240
+#define TELA_RELOGIO  0x01
+#define TELA_CARTOES  0x02
+#define TELA_MENSAGEM 0x04
+#define TELA_ANIM     0x08
+#define TELA_MUSICA   0x10
+#define TELA_CLIMA    0x20
+#define TELA_NOTIF    0x40
+#define TELA_TODAS    0x7F
+#define ANIM_RAM_MAX  40960
+#define N_SLOTS       8
+#define SLOT_SIZE     0x40000
+#define SLOT_HDR      16
+#define SECTOR        4096
+
+static volatile uint8_t s_telas = TELA_TODAS;
+static SemaphoreHandle_t s_anim_mx;   // protege a animacao em uso (a tela segura enquanto desenha)
+static char s_anim_sel[8] = "m1";
+static const uint8_t *s_anim_ptr;
+static size_t s_anim_len;
+static int s_anim_nf;
+static esp_partition_mmap_handle_t s_anim_map;
+static bool s_anim_mapped;
+static uint8_t *s_ram;
+static size_t s_ram_len;
+static bool s_ram_ok;
+static const esp_partition_t *s_data;
+static volatile bool s_storage_ok;
+static volatile uint8_t s_slots;      // bit k = posicao k tem animacao gravada
+static volatile int s_copy = 0;       // substituir-fabrica: 0 nada, 1..100 copiando (%), 101 pronto, -1 erro
+
+static void save_u8(const char *k, uint8_t v)
+{
+    if (s_nvs_ok && nvs_set_u8(s_nh, k, v) == ESP_OK) nvs_commit(s_nh);
+}
+
+static void save_str(const char *k, const char *v)
+{
+    if (s_nvs_ok && nvs_set_str(s_nh, k, v) == ESP_OK) nvs_commit(s_nh);
+}
+
+static bool other_is_ours(void)
+{
+    const esp_partition_t *o = other_slot();
+    esp_app_desc_t d;
+    return o && esp_ota_get_partition_description(o, &d) == ESP_OK && strncmp(d.project_name, "relogiobt", sizeof d.project_name) == 0;
+}
+
+static void storage_refresh(void)
+{
+    s_storage_ok = s_data && other_is_ours();
+    uint8_t bits = 0;
+    if (s_storage_ok) {
+        for (int k = 0; k < N_SLOTS; k++) {
+            uint8_t h[SLOT_HDR];
+            if (esp_partition_read(s_data, (size_t)k * SLOT_SIZE, h, sizeof h) != ESP_OK) continue;
+            uint32_t len = (uint32_t)h[4] | (uint32_t)h[5] << 8 | (uint32_t)h[6] << 16 | (uint32_t)h[7] << 24;
+            if (!memcmp(h, "RBT1", 4) && len > 0 && len <= SLOT_SIZE - SLOT_HDR) bits |= (uint8_t)(1u << k);
+        }
+    }
+    s_slots = bits;
+}
+
+static void anim_drop_locked(void)
+{
+    if (s_anim_mapped) esp_partition_munmap(s_anim_map);
+    s_anim_mapped = false;
+    s_anim_ptr = NULL;
+    s_anim_len = 0;
+    s_anim_nf = 0;
+}
+
+// Escolhe a animacao: "off", "m1".."m5" (embutidas), "ram", "s0".."s7" (gravadas). Salva a escolha. false = nao deu.
+static bool anim_select(const char *sel)
+{
+    bool ok = false;
+    xSemaphoreTake(s_anim_mx, portMAX_DELAY);
+    anim_drop_locked();
+    if (!strcmp(sel, "off")) {
+        ok = true;
+    } else if (sel[0] == 'm' && sel[1] >= '1' && sel[1] < '1' + N_MASCOTES && !sel[2]) {
+        s_anim_ptr = MASCOTES[sel[1] - '1'].dados;
+        s_anim_len = MASCOTES[sel[1] - '1'].tam;
+    } else if (!strcmp(sel, "ram") && s_ram_ok) {
+        s_anim_ptr = s_ram;
+        s_anim_len = s_ram_len;
+    } else if (sel[0] == 's' && sel[1] >= '0' && sel[1] < '0' + N_SLOTS && !sel[2] && s_storage_ok && (s_slots & (1u << (sel[1] - '0')))) {
+        size_t base = (size_t)(sel[1] - '0') * SLOT_SIZE;
+        uint8_t h[SLOT_HDR];
+        const void *p = NULL;
+        if (esp_partition_read(s_data, base, h, sizeof h) == ESP_OK) {
+            uint32_t len = (uint32_t)h[4] | (uint32_t)h[5] << 8 | (uint32_t)h[6] << 16 | (uint32_t)h[7] << 24;
+            if (len > 0 && len <= SLOT_SIZE - SLOT_HDR &&
+                esp_partition_mmap(s_data, base, SLOT_HDR + len, ESP_PARTITION_MMAP_DATA, &p, &s_anim_map) == ESP_OK) {
+                s_anim_mapped = true;
+                s_anim_ptr = (const uint8_t *)p + SLOT_HDR;
+                s_anim_len = len;
+            }
+        }
+    }
+    if (s_anim_ptr) {
+        s_anim_nf = ui_anim_check(s_anim_ptr, s_anim_len);
+        ok = s_anim_nf > 0;
+        if (!ok) anim_drop_locked();
+    }
+    if (ok) strlcpy(s_anim_sel, sel, sizeof s_anim_sel);
+    xSemaphoreGive(s_anim_mx);
+    if (ok) save_str("anim", sel);
+    redraw();
+    return ok;
+}
+
+// Tira a animacao de uso se ela estiver em `sel` (antes de sobrescrever a RAM ou uma posicao).
+static void anim_release(const char *sel)
+{
+    xSemaphoreTake(s_anim_mx, portMAX_DELAY);
+    if (!strcmp(s_anim_sel, sel)) anim_drop_locked();
+    xSemaphoreGive(s_anim_mx);
+}
+
+// substituir-fabrica: copia este programa para o outro slot (o do firmware de fabrica). Nao muda o slot de boot.
+static void copy_task(void *arg)
+{
+    static uint8_t b[SECTOR];
+    const esp_partition_t *run = esp_ota_get_running_partition(), *o = other_slot();
+    esp_ota_handle_t h;
+    s_copy = 1;
+    if (!run || !o || esp_ota_begin(o, OTA_WITH_SEQUENTIAL_WRITES, &h) != ESP_OK) { s_copy = -1; goto out; }
+    for (size_t off = 0; off < run->size; off += SECTOR) {
+        if (esp_partition_read(run, off, b, SECTOR) != ESP_OK || esp_ota_write(h, b, SECTOR) != ESP_OK) {
+            esp_ota_abort(h);
+            s_copy = -1;
+            goto out;
+        }
+        s_copy = 1 + (int)(off * 99 / run->size);
+        vTaskDelay(1);
+    }
+    s_copy = esp_ota_end(h) == ESP_OK ? 101 : -1;
+    storage_refresh();
+out:
+    redraw();
+    vTaskDelete(NULL);
+}
+
+static void reboot_task(void *arg)
+{
+    vTaskDelay(pdMS_TO_TICKS(800));
+    rst_store(0);
+    esp_restart();
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Tela (ST7789 240x240, inicializacao igual a do estagio 1 do sdc2-desk-clock, provada no aparelho). O desenho em si
+// esta em ui.c (C puro, testado no PC com tools/preview.c).
+
 #define LCD_STRIP  16
 #define PIN_SCLK   1
 #define PIN_MOSI   2
@@ -150,168 +318,60 @@ static bool pair_window_open(void)
 #define PIN_RST    3
 #define PIN_BL     5      // ativo em nivel baixo
 
-#define RGB(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
-#define C_BG     RGB(16, 14, 12)
-#define C_WHITE  RGB(240, 236, 228)
-#define C_GREY   RGB(150, 144, 136)
-#define C_ORANGE RGB(217, 119, 87)
-#define C_GREEN  RGB(90, 200, 120)
-#define C_YELLOW RGB(230, 190, 70)
-#define C_RED    RGB(230, 80, 70)
-
 static SemaphoreHandle_t s_dma_done;
 static ledc_channel_config_t s_lc;
 static bool s_bl_ok;
+static ui_state_t s_ui;   // so a tarefa da tela usa
 
-static inline uint16_t be16(uint16_t v) { return (uint16_t)((v << 8) | (v >> 8)); }   // o painel recebe big-endian
-
-typedef struct { int16_t x, y; uint8_t scale; uint16_t color; char s[32]; } item_t;
-#define MAX_ITEMS 14
-static item_t s_items[MAX_ITEMS];
-static int s_nitems;
-
-static void add(int x, int y, int scale, uint16_t color, const char *s)
+static void snapshot(ui_state_t *u)
 {
-    if (s_nitems >= MAX_ITEMS) return;
-    item_t *it = &s_items[s_nitems++];
-    it->x = (int16_t)x;
-    it->y = (int16_t)y;
-    it->scale = (uint8_t)scale;
-    it->color = color;
-    strlcpy(it->s, s, sizeof it->s);
-}
-
-static void addc(int y, int scale, uint16_t color, const char *s)
-{
-    int w = (int)strlen(s) * 8 * scale;
-    add(w < LCD_W ? (LCD_W - w) / 2 : 0, y, scale, color, s);
-}
-
-// Quebra o texto em ate maxl linhas de no maximo 15 caracteres, cortando em espacos quando da.
-static int wrap(const char *src, char lines[][16], int maxl)
-{
-    int n = 0;
-    const char *p = src;
-    while (*p && n < maxl) {
-        while (*p == ' ') p++;
-        if (!*p) break;
-        int len = (int)strlen(p);
-        if (len <= 15) {
-            memcpy(lines[n], p, (size_t)len);
-            lines[n][len] = 0;
-            n++;
-            break;
-        }
-        int cut = 15;
-        while (cut > 0 && p[cut] != ' ') cut--;
-        if (cut == 0) cut = 15;
-        memcpy(lines[n], p, (size_t)cut);
-        lines[n][cut] = 0;
-        n++;
-        p += cut;
-    }
-    return n;
-}
-
-static void build_screen(void)
-{
-    static const char *dias[7] = { "dom", "seg", "ter", "qua", "qui", "sex", "sab" };
-    char text[TEXT_MAX + 1];
-    int64_t epoch_at = 0, us_at = 0;
-    int tz = 0;
     xSemaphoreTake(s_mx, portMAX_DELAY);
-    strlcpy(text, s_text, sizeof text);
-    epoch_at = s_epoch_at_set;
-    us_at = s_us_at_set;
-    tz = s_tz_min;
+    memcpy(u->text, s_text, sizeof u->text);
+    memcpy(u->cards, s_cards, sizeof u->cards);
+    u->notif = s_notif;
+    u->music = s_music;
+    u->weather = s_weather;
+    int64_t epoch_at = s_epoch_at_set, us_at = s_us_at_set;
+    int tz = s_tz_min;
     xSemaphoreGive(s_mx);
 
-    memset(s_items, 0, sizeof s_items);
-    s_nitems = 0;
-
-    if (s_passkey_on) {
-        char pk[16];
-        snprintf(pk, sizeof pk, "%06u", (unsigned)(s_passkey % 1000000u));
-        addc(40, 2, C_ORANGE, "PAREAMENTO");
-        addc(96, 4, C_WHITE, pk);
-        addc(160, 2, C_GREY, "digite no PC");
-        return;
-    }
-
-    char st[32];
-    uint16_t sc;
-    if (s_ble_err) { snprintf(st, sizeof st, "BT erro %d", s_ble_err); sc = C_RED; }
-    else if (!s_ble_up) { strlcpy(st, "BT iniciando", sizeof st); sc = C_GREY; }
-    else if (s_secure) { strlcpy(st, "BT conectado", sizeof st); sc = C_GREEN; }
-    else if (s_connected) { strlcpy(st, "BT conectando", sizeof st); sc = C_YELLOW; }
-    else { strlcpy(st, "BT aguardando", sizeof st); sc = C_GREY; }
-    add(4, 4, 2, sc, st);
-
-    char sm[32] = "";
-    if (!s_sc.kept) snprintf(sm, sizeof sm, "teste %umin", (unsigned)((ms_left() + 59999u) / 60000u));
-    if (s_ble_up && pair_window_open()) strlcat(sm, sm[0] ? "  parear: on" : "parear: on", sizeof sm);
-    if (sm[0]) add(4, 24, 1, C_GREY, sm);
-
-    char hh[16], dt[48];
-    if (s_time_set) {
+    uint8_t telas = s_telas;
+    u->show_clock = telas & TELA_RELOGIO;
+    u->show_cards = telas & TELA_CARTOES;
+    u->show_msg = telas & TELA_MENSAGEM;
+    u->show_anim = telas & TELA_ANIM;
+    u->show_music = telas & TELA_MUSICA;
+    u->show_weather = telas & TELA_CLIMA;
+    u->notif_on = (telas & TELA_NOTIF) && esp_timer_get_time() < s_notif_until;
+    u->anim = s_anim_ptr;          // quem chama segura s_anim_mx ate terminar de desenhar
+    u->anim_len = s_anim_len;
+    u->ble_err = s_ble_err;
+    u->bt = s_ble_err ? UI_BT_ERR : !s_ble_up ? UI_BT_START : s_secure ? UI_BT_OK : s_connected ? UI_BT_LINKING : UI_BT_IDLE;
+    u->passkey_on = s_passkey_on;
+    u->passkey = s_passkey;
+    u->kept = s_sc.kept;
+    u->trial_min = (ms_left() + 59999u) / 60000u;
+    u->pair_open = s_ble_up && pair_window_open();
+    u->time_set = s_time_set;
+    if (u->time_set) {
         int64_t now = epoch_at + (esp_timer_get_time() - us_at) / 1000000 + (int64_t)tz * 60;
         time_t t = (time_t)now;
         struct tm tm;
         gmtime_r(&t, &tm);
-        snprintf(hh, sizeof hh, "%02d:%02d", tm.tm_hour, tm.tm_min);
-        snprintf(dt, sizeof dt, "%s %02d/%02d/%04d", dias[tm.tm_wday % 7], tm.tm_mday, tm.tm_mon + 1, tm.tm_year + 1900);
-    } else {
-        strlcpy(hh, "--:--", sizeof hh);
-        strlcpy(dt, "sem hora", sizeof dt);
+        u->hour = tm.tm_hour;
+        u->min = tm.tm_min;
+        u->wday = tm.tm_wday;
+        u->mday = tm.tm_mday;
+        u->mon = tm.tm_mon;
+        u->year = tm.tm_year + 1900;
     }
-    addc(44, 5, C_ORANGE, hh);
-    addc(96, 2, C_WHITE, dt);
-
-    char lines[6][16];
-    int n = wrap(text, lines, 6);
-    for (int i = 0; i < n; i++) addc(126 + i * 18, 2, C_WHITE, lines[i]);
-}
-
-static uint32_t screen_sig(void)
-{
-    uint32_t h = 2166136261u;   // FNV-1a
-    const uint8_t *p = (const uint8_t *)s_items;
-    for (size_t i = 0; i < sizeof s_items; i++) { h ^= p[i]; h *= 16777619u; }
-    return h ^ (uint32_t)s_nitems;
 }
 
 static bool render(esp_lcd_panel_handle_t panel, uint16_t *buf)
 {
-    const uint16_t bg = be16(C_BG);
-    for (int y0 = 0; y0 < LCD_H; y0 += LCD_STRIP) {
-        for (int i = 0; i < LCD_W * LCD_STRIP; i++) buf[i] = bg;
-        for (int k = 0; k < s_nitems; k++) {
-            const item_t *it = &s_items[k];
-            int sc = it->scale, h = 8 * sc;
-            if (sc < 1 || it->y >= y0 + LCD_STRIP || it->y + h <= y0) continue;
-            uint16_t col = be16(it->color);
-            int len = (int)strlen(it->s);
-            int ys = it->y > y0 ? it->y : y0;
-            for (int yy = ys; yy < y0 + LCD_STRIP && yy < it->y + h; yy++) {
-                int gy = (yy - it->y) / sc;
-                uint16_t *row = buf + (yy - y0) * LCD_W;
-                for (int c = 0; c < len; c++) {
-                    unsigned char ch = (unsigned char)it->s[c];
-                    if (ch < FONT_FIRST || ch > FONT_LAST) ch = '?';
-                    uint8_t bits = font8x8[ch - FONT_FIRST][gy];
-                    if (!bits) continue;
-                    for (int gx = 0; gx < 8; gx++) {
-                        if (!(bits & (1u << gx))) continue;
-                        int x = it->x + (c * 8 + gx) * sc;
-                        for (int dx = 0; dx < sc; dx++) {
-                            int xx = x + dx;
-                            if (xx >= 0 && xx < LCD_W) row[xx] = col;
-                        }
-                    }
-                }
-            }
-        }
-        if (esp_lcd_panel_draw_bitmap(panel, 0, y0, LCD_W, y0 + LCD_STRIP, buf) != ESP_OK) return false;
+    for (int y0 = 0; y0 < UI_H; y0 += LCD_STRIP) {
+        ui_render(y0, LCD_STRIP, buf);
+        if (esp_lcd_panel_draw_bitmap(panel, 0, y0, UI_W, y0 + LCD_STRIP, buf) != ESP_OK) return false;
         if (xSemaphoreTake(s_dma_done, pdMS_TO_TICKS(500)) != pdTRUE) return false;
     }
     return true;
@@ -342,13 +402,13 @@ static void screen_task(void *arg)
     if (gpio_config(&bl) != ESP_OK || gpio_set_level(PIN_BL, 1) != ESP_OK) goto stop;   // luz de fundo apagada
 
     s_dma_done = xSemaphoreCreateBinary();
-    buf = heap_caps_malloc(LCD_W * LCD_STRIP * sizeof(uint16_t), MALLOC_CAP_DMA);
+    buf = heap_caps_malloc(UI_W * LCD_STRIP * sizeof(uint16_t), MALLOC_CAP_DMA);
     if (!s_dma_done || !buf) goto stop;
 
     const spi_bus_config_t bc = {
         .sclk_io_num = PIN_SCLK, .mosi_io_num = PIN_MOSI, .miso_io_num = -1,
         .quadwp_io_num = -1, .quadhd_io_num = -1,
-        .max_transfer_sz = LCD_W * LCD_STRIP * sizeof(uint16_t),
+        .max_transfer_sz = UI_W * LCD_STRIP * sizeof(uint16_t),
     };
     if (spi_bus_initialize(SPI2_HOST, &bc, SPI_DMA_CH_AUTO) != ESP_OK) goto stop;
 
@@ -367,9 +427,16 @@ static void screen_task(void *arg)
     if (esp_lcd_panel_init(panel) != ESP_OK) goto stop;
     if (esp_lcd_panel_invert_color(panel, true) != ESP_OK) goto stop;
 
-    build_screen();
-    uint32_t last = screen_sig();
-    if (!render(panel, buf)) goto stop;
+    int screen = 0, frame = 0;
+    bool was_anim = false;
+    int64_t since = esp_timer_get_time(), next_frame = 0;
+    xSemaphoreTake(s_anim_mx, portMAX_DELAY);
+    snapshot(&s_ui);
+    ui_build(&s_ui, screen);
+    bool drawn = render(panel, buf);
+    xSemaphoreGive(s_anim_mx);
+    uint32_t last = ui_sig();
+    if (!drawn) goto stop;
     if (esp_lcd_panel_disp_on_off(panel, true) != ESP_OK) goto stop;
 
     // Luz de fundo so agora: LEDC com saida invertida, duty = brilho.
@@ -387,32 +454,65 @@ static void screen_task(void *arg)
     s_bl_ok = true;
     uint8_t bright = s_bright;
 
+    int wait_ms = 500;
     for (;;) {
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms));
         if (s_bright != bright) {
             bright = s_bright;
             set_backlight(bright);
         }
-        build_screen();
-        uint32_t sig = screen_sig();
+        xSemaphoreTake(s_anim_mx, portMAX_DELAY);
+        snapshot(&s_ui);
+        int n = ui_screen_count(&s_ui);
+        int64_t now = esp_timer_get_time();
+        bool long_screen = ui_screen_is_clock(&s_ui, screen) || ui_screen_is_anim(&s_ui, screen);
+        int64_t dwell = (int64_t)(s_rot < 3 ? 3 : s_rot) * 1000000 * (long_screen ? 2 : 1);
+        if (screen >= n) { screen = 0; since = now; }
+        else if (n > 1 && now - since >= dwell) { screen = (screen + 1) % n; since = now; }
+        wait_ms = 500;
+        bool is_anim = ui_screen_is_anim(&s_ui, screen) && s_anim_nf > 0;
+        if (is_anim) {
+            if (!was_anim) { frame = 0; next_frame = now + (int64_t)ui_anim_delay(s_anim_ptr, 0) * 1000; }
+            else if (now >= next_frame) {
+                frame = (frame + 1) % s_anim_nf;
+                next_frame = now + (int64_t)ui_anim_delay(s_anim_ptr, frame) * 1000;
+            }
+            int64_t left = (next_frame - now) / 1000;
+            wait_ms = left < 10 ? 10 : left > 500 ? 500 : (int)left;
+        }
+        was_anim = is_anim;
+        s_ui.anim_frame = frame;
+        ui_build(&s_ui, screen);
+        uint32_t sig = ui_sig();
+        bool ok = true;
         if (sig != last) {
-            if (!render(panel, buf)) goto stop;
+            ok = render(panel, buf);
             last = sig;
         }
+        xSemaphoreGive(s_anim_mx);
+        if (!ok) goto stop;
     }
 stop:
     vTaskDelete(NULL);   // tela morta: o resto (Bluetooth, rede de seguranca) continua
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Bluetooth (NimBLE, so periferico). Servico proprio com 4 caracteristicas, todas exigindo link criptografado e
+// Bluetooth (NimBLE, so periferico). Servico proprio com 5 caracteristicas, todas exigindo link criptografado e
 // autenticado (pareamento com senha):
 //   7e1a0001 hora    (escrita): 6 bytes LE: epoch u32 + fuso em minutos i16
-//   7e1a0002 texto   (escrita): ate 200 bytes ASCII, mostrado na tela; vazio apaga
-//   7e1a0003 comando (escrita): "brilho N" | "limpar" | "esquecer" | "voltar-fabrica"
+//   7e1a0002 texto   (escrita): ate 200 bytes UTF-8, mostrado na tela de mensagem; vazio apaga
+//   7e1a0003 comando (escrita): "brilho N" | "rotacao N" | "telas RCMAPWN" (0/1: relogio cartoes mensagem animacao
+//                               musica clima notificacoes; 4 a 7 digitos) | "anim m1..m5|ram|s0..s7|off" |
+//                               "limpar" | "esquecer" | "voltar-fabrica" | "substituir-fabrica sim"
 //   7e1a0004 status  (leitura): texto curto
+//   7e1a0005 cartao  (escrita): "slot|titulo|rotulo;valor;pct|..." (UTF-8, ate 4 linhas; titulo vazio apaga o cartao)
+//   7e1a0006 animacao (escrita): 1 inicio [u32 tamanho][u8 destino 0..7 ou 255=RAM] | 2 dados [u32 pos][bytes] |
+//                               3 fim [u32 crc32] | 4 apagar [u8 posicao]
+//   7e1a0007 atualizacao (escrita): 16 inicio [u32 tamanho][u8 1 = pode apagar o firmware de fabrica] |
+//                               17 dados [u32 pos][bytes] | 18 fim (confere, troca o slot de boot e reinicia) | 19 cancelar
+//   7e1a0008 informacoes (escrita): notificacao, musica ou clima vindos do PC (formato em ui.h, ui_parse_info)
 
-enum { CH_TIME = 1, CH_TEXT, CH_CMD, CH_STATUS };
+enum { CH_TIME = 1, CH_TEXT, CH_CMD, CH_STATUS, CH_CARD, CH_ANIM, CH_OTA, CH_INFO };
 
 static const ble_uuid128_t UUID_SVC = BLE_UUID128_INIT(
     0x5f, 0x4e, 0x3d, 0x2c, 0x1b, 0x0a, 0x3f, 0x9c, 0x8a, 0x4b, 0x2d, 0x5e, 0x00, 0x00, 0x1a, 0x7e);
@@ -424,6 +524,14 @@ static const ble_uuid128_t UUID_CMD = BLE_UUID128_INIT(
     0x5f, 0x4e, 0x3d, 0x2c, 0x1b, 0x0a, 0x3f, 0x9c, 0x8a, 0x4b, 0x2d, 0x5e, 0x03, 0x00, 0x1a, 0x7e);
 static const ble_uuid128_t UUID_STATUS = BLE_UUID128_INIT(
     0x5f, 0x4e, 0x3d, 0x2c, 0x1b, 0x0a, 0x3f, 0x9c, 0x8a, 0x4b, 0x2d, 0x5e, 0x04, 0x00, 0x1a, 0x7e);
+static const ble_uuid128_t UUID_CARD = BLE_UUID128_INIT(
+    0x5f, 0x4e, 0x3d, 0x2c, 0x1b, 0x0a, 0x3f, 0x9c, 0x8a, 0x4b, 0x2d, 0x5e, 0x05, 0x00, 0x1a, 0x7e);
+static const ble_uuid128_t UUID_ANIM = BLE_UUID128_INIT(
+    0x5f, 0x4e, 0x3d, 0x2c, 0x1b, 0x0a, 0x3f, 0x9c, 0x8a, 0x4b, 0x2d, 0x5e, 0x06, 0x00, 0x1a, 0x7e);
+static const ble_uuid128_t UUID_OTA = BLE_UUID128_INIT(
+    0x5f, 0x4e, 0x3d, 0x2c, 0x1b, 0x0a, 0x3f, 0x9c, 0x8a, 0x4b, 0x2d, 0x5e, 0x07, 0x00, 0x1a, 0x7e);
+static const ble_uuid128_t UUID_INFO = BLE_UUID128_INIT(
+    0x5f, 0x4e, 0x3d, 0x2c, 0x1b, 0x0a, 0x3f, 0x9c, 0x8a, 0x4b, 0x2d, 0x5e, 0x08, 0x00, 0x1a, 0x7e);
 
 static void bonds_refresh(void)
 {
@@ -433,9 +541,21 @@ static void bonds_refresh(void)
 
 static int status_text(char *b, size_t n)
 {
-    int r = snprintf(b, n, "ver=%s up=%lu kept=%d teste_ms=%lu pcs=%d heap=%u pwr=%u",
+    char other[33] = "-";
+    const esp_partition_t *o = other_slot();
+    esp_app_desc_t d;
+    if (o && esp_ota_get_partition_description(o, &d) == ESP_OK) {
+        size_t i = 0;
+        for (; i < sizeof other - 1 && d.project_name[i]; i++) {
+            char c = d.project_name[i];
+            other[i] = (c > 0x20 && c < 0x7f) ? c : '_';
+        }
+        other[i] = 0;
+    }
+    int r = snprintf(b, n, "ver=%s up=%lu kept=%d teste_ms=%lu pcs=%d heap=%u pwr=%u outro=%s dados=%d slots=%u anim=%s telas=%u copia=%d",
                      VER, (unsigned long)(esp_timer_get_time() / 1000000), s_sc.kept ? 1 : 0, (unsigned long)ms_left(),
-                     s_bonds, (unsigned)esp_get_free_heap_size(), (unsigned)s_pwr);
+                     s_bonds, (unsigned)esp_get_free_heap_size(), (unsigned)s_pwr, other, s_storage_ok ? 1 : 0,
+                     (unsigned)s_slots, s_anim_sel, (unsigned)s_telas, s_copy);
     if (r < 0) return 0;
     return r >= (int)n ? (int)n - 1 : r;
 }
@@ -454,12 +574,50 @@ static int handle_cmd(char *c, uint16_t conn)
             if (v > 100) return BLE_ATT_ERR_UNLIKELY;
         }
         s_bright = (uint8_t)(v < 5 ? 5 : v);
+        save_u8("bright", s_bright);
         redraw();
         return 0;
+    }
+    if (starts(c, "rotacao ")) {
+        int v = 0;
+        const char *p = c + 8;
+        if (!*p) return BLE_ATT_ERR_UNLIKELY;
+        for (; *p; p++) {
+            if (*p < '0' || *p > '9') return BLE_ATT_ERR_UNLIKELY;
+            v = v * 10 + (*p - '0');
+            if (v > 60) return BLE_ATT_ERR_UNLIKELY;
+        }
+        s_rot = (uint8_t)(v < 3 ? 3 : v);
+        save_u8("rot", s_rot);
+        redraw();
+        return 0;
+    }
+    if (starts(c, "telas ")) {
+        const char *p = c + 6;
+        size_t np = strlen(p);
+        if (np < 4 || np > 7) return BLE_ATT_ERR_UNLIKELY;
+        uint8_t v = np < 7 ? (uint8_t)(TELA_TODAS & ~((1u << np) - 1)) : 0;   // app antigo: as telas novas ficam ligadas
+        for (size_t i = 0; i < np; i++) {
+            if (p[i] != '0' && p[i] != '1') return BLE_ATT_ERR_UNLIKELY;
+            if (p[i] == '1') v |= (uint8_t)(1u << i);
+        }
+        s_telas = v;
+        save_u8("telas", v);
+        redraw();
+        return 0;
+    }
+    if (starts(c, "anim ")) {
+        return anim_select(c + 5) ? 0 : BLE_ATT_ERR_UNLIKELY;
+    }
+    if (!strcmp(c, "substituir-fabrica sim")) {
+        if (other_is_ours()) { s_copy = 101; storage_refresh(); return 0; }
+        if (s_copy > 0 && s_copy <= 100) return 0;   // ja copiando
+        return xTaskCreate(copy_task, "copia", 3072, NULL, 3, NULL) == pdPASS ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
     }
     if (!strcmp(c, "limpar")) {
         xSemaphoreTake(s_mx, portMAX_DELAY);
         s_text[0] = 0;
+        memset(s_cards, 0, sizeof s_cards);
         xSemaphoreGive(s_mx);
         redraw();
         return 0;
@@ -478,21 +636,175 @@ static int handle_cmd(char *c, uint16_t conn)
     return BLE_ATT_ERR_UNLIKELY;
 }
 
+static inline uint32_t le32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+
+// ---- envio de animacao (so a tarefa do NimBLE mexe em s_up) ----
+static struct { bool active; int dest; uint32_t total, got, erased; } s_up;   // dest 255 = RAM
+
+static int up_fail(void)
+{
+    s_up.active = false;
+    return BLE_ATT_ERR_UNLIKELY;
+}
+
+static int anim_write(const uint8_t *b, uint16_t len)
+{
+    if (len < 1) return BLE_ATT_ERR_UNLIKELY;
+    switch (b[0]) {
+    case 1: {   // inicio
+        if (len != 6) return up_fail();
+        uint32_t total = le32(b + 1);
+        int dest = b[5];
+        if (total == 0) return up_fail();
+        if (dest == 255) {
+            if (total > ANIM_RAM_MAX) return up_fail();
+            anim_release("ram");
+            s_ram_ok = false;
+            if (!s_ram) s_ram = malloc(ANIM_RAM_MAX);
+            if (!s_ram) return up_fail();
+        } else {
+            if (dest >= N_SLOTS || !s_storage_ok || total > SLOT_SIZE - SLOT_HDR) return up_fail();
+            char sel[4] = { 's', (char)('0' + dest), 0, 0 };
+            anim_release(sel);
+            s_slots &= (uint8_t)~(1u << dest);
+            if (esp_partition_erase_range(s_data, (size_t)dest * SLOT_SIZE, SECTOR) != ESP_OK) return up_fail();
+        }
+        s_up.active = true;
+        s_up.dest = dest;
+        s_up.total = total;
+        s_up.got = 0;
+        s_up.erased = SECTOR;
+        return 0;
+    }
+    case 2: {   // dados
+        if (!s_up.active || len < 6) return up_fail();
+        uint32_t off = le32(b + 1), n = (uint32_t)len - 5;
+        if (off != s_up.got || n > s_up.total - s_up.got) return up_fail();
+        if (s_up.dest == 255) {
+            memcpy(s_ram + off, b + 5, n);
+        } else {
+            size_t base = (size_t)s_up.dest * SLOT_SIZE;
+            while (s_up.erased < SLOT_HDR + off + n) {
+                if (esp_partition_erase_range(s_data, base + s_up.erased, SECTOR) != ESP_OK) return up_fail();
+                s_up.erased += SECTOR;
+            }
+            if (esp_partition_write(s_data, base + SLOT_HDR + off, b + 5, n) != ESP_OK) return up_fail();
+        }
+        s_up.got += n;
+        return 0;
+    }
+    case 3: {   // fim: confere o CRC e o formato, depois passa a mostrar
+        if (!s_up.active || len != 5 || s_up.got != s_up.total) return up_fail();
+        uint32_t want = le32(b + 1), crc = 0;
+        s_up.active = false;
+        if (s_up.dest == 255) {
+            crc = ui_crc32(0, s_ram, s_up.total);
+            if (crc != want || ui_anim_check(s_ram, s_up.total) <= 0) return BLE_ATT_ERR_UNLIKELY;
+            s_ram_len = s_up.total;
+            s_ram_ok = true;
+            return anim_select("ram") ? 0 : BLE_ATT_ERR_UNLIKELY;
+        }
+        size_t base = (size_t)s_up.dest * SLOT_SIZE;
+        uint8_t chunk[128];
+        for (uint32_t p = 0; p < s_up.total; p += sizeof chunk) {
+            uint32_t m = s_up.total - p < sizeof chunk ? s_up.total - p : sizeof chunk;
+            if (esp_partition_read(s_data, base + SLOT_HDR + p, chunk, m) != ESP_OK) return BLE_ATT_ERR_UNLIKELY;
+            crc = ui_crc32(crc, chunk, m);
+        }
+        if (crc != want) return BLE_ATT_ERR_UNLIKELY;
+        uint8_t h[SLOT_HDR] = { 'R', 'B', 'T', '1' };
+        for (int i = 0; i < 4; i++) {
+            h[4 + i] = (uint8_t)(s_up.total >> (8 * i));
+            h[8 + i] = (uint8_t)(crc >> (8 * i));
+        }
+        if (esp_partition_write(s_data, base, h, sizeof h) != ESP_OK) return BLE_ATT_ERR_UNLIKELY;
+        s_slots |= (uint8_t)(1u << s_up.dest);
+        char sel[4] = { 's', (char)('0' + s_up.dest), 0, 0 };
+        return anim_select(sel) ? 0 : BLE_ATT_ERR_UNLIKELY;
+    }
+    case 4: {   // apagar posicao
+        if (len != 2 || b[1] >= N_SLOTS || !s_storage_ok) return BLE_ATT_ERR_UNLIKELY;
+        char sel[4] = { 's', (char)('0' + b[1]), 0, 0 };
+        anim_release(sel);
+        s_slots &= (uint8_t)~(1u << b[1]);
+        return esp_partition_erase_range(s_data, (size_t)b[1] * SLOT_SIZE, SECTOR) == ESP_OK ? 0 : BLE_ATT_ERR_UNLIKELY;
+    }
+    default:
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+}
+
+// ---- atualizacao do firmware pelo Bluetooth: grava o OUTRO slot; o novo programa entra em periodo de teste e, se nao
+// for mantido, o relogio volta para este. Se o outro slot ainda e o firmware de fabrica, so com confirmacao explicita. ----
+static struct { bool active; esp_ota_handle_t h; const esp_partition_t *p; uint32_t total, got; } s_ota;
+
+static int ota_fail(void)
+{
+    if (s_ota.active) esp_ota_abort(s_ota.h);
+    s_ota.active = false;
+    return BLE_ATT_ERR_UNLIKELY;
+}
+
+static int ota_write(const uint8_t *b, uint16_t len)
+{
+    if (len < 1) return BLE_ATT_ERR_UNLIKELY;
+    switch (b[0]) {
+    case 16: {
+        if (len != 6) return ota_fail();
+        if (s_ota.active) ota_fail();
+        uint32_t total = le32(b + 1);
+        const esp_partition_t *o = other_slot();
+        if (!o || total == 0 || total > o->size) return ota_fail();
+        if (!other_is_ours() && b[5] != 1) return ota_fail();   // ainda e o de fabrica: precisa de confirmacao
+        if (s_copy > 0 && s_copy <= 100) return ota_fail();     // copia em andamento
+        if (esp_ota_begin(o, OTA_WITH_SEQUENTIAL_WRITES, &s_ota.h) != ESP_OK) return BLE_ATT_ERR_UNLIKELY;
+        s_storage_ok = false;   // o outro slot deixa de ser um programa valido ate o fim
+        s_ota.active = true;
+        s_ota.p = o;
+        s_ota.total = total;
+        s_ota.got = 0;
+        return 0;
+    }
+    case 17: {
+        if (!s_ota.active || len < 6) return ota_fail();
+        uint32_t off = le32(b + 1), n = (uint32_t)len - 5;
+        if (off != s_ota.got || n > s_ota.total - s_ota.got) return ota_fail();
+        if (esp_ota_write(s_ota.h, b + 5, n) != ESP_OK) return ota_fail();
+        s_ota.got += n;
+        return 0;
+    }
+    case 18: {
+        if (!s_ota.active || s_ota.got != s_ota.total) return ota_fail();
+        s_ota.active = false;
+        if (esp_ota_end(s_ota.h) != ESP_OK) { storage_refresh(); return BLE_ATT_ERR_UNLIKELY; }   // imagem invalida: nada muda
+        if (esp_ota_set_boot_partition(s_ota.p) != ESP_OK) { storage_refresh(); return BLE_ATT_ERR_UNLIKELY; }
+        if (xTaskCreate(reboot_task, "rb", 2048, NULL, 5, NULL) != pdPASS) { rst_store(0); esp_restart(); }
+        return 0;
+    }
+    case 19:
+        ota_fail();
+        storage_refresh();
+        return 0;
+    default:
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+}
+
 static int chr_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
     int which = (int)(intptr_t)arg;
     if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
         if (which != CH_STATUS) return BLE_ATT_ERR_UNLIKELY;
-        char b[160];
+        char b[256];
         int n = status_text(b, sizeof b);
         return os_mbuf_append(ctxt->om, b, (uint16_t)n) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
     }
     if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) return BLE_ATT_ERR_UNLIKELY;
 
-    uint8_t buf[TEXT_MAX + 1];
+    static uint8_t buf[WRITE_MAX + 1];   // so a tarefa do NimBLE chama isto: um buffer estatico poupa a pilha dela
     uint16_t len = 0;
-    if (OS_MBUF_PKTLEN(ctxt->om) > TEXT_MAX) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
-    if (ble_hs_mbuf_to_flat(ctxt->om, buf, TEXT_MAX, &len) != 0) return BLE_ATT_ERR_UNLIKELY;
+    if (OS_MBUF_PKTLEN(ctxt->om) > WRITE_MAX) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    if (ble_hs_mbuf_to_flat(ctxt->om, buf, WRITE_MAX, &len) != 0) return BLE_ATT_ERR_UNLIKELY;
     buf[len] = 0;
 
     switch (which) {
@@ -511,9 +823,9 @@ static int chr_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt 
         return 0;
     }
     case CH_TEXT: {
-        for (uint16_t i = 0; i < len; i++) {
-            if (buf[i] == '\n' || buf[i] == '\r' || buf[i] == '\t') buf[i] = ' ';
-            else if (buf[i] < 0x20 || buf[i] > 0x7e) buf[i] = '?';
+        if (len > TEXT_MAX) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+        for (uint16_t i = 0; i < len; i++) {   // UTF-8 passa; controles viram espaco (ui.c troca o que nao souber por '?')
+            if (buf[i] < 0x20 || buf[i] == 0x7f) buf[i] = ' ';
         }
         xSemaphoreTake(s_mx, portMAX_DELAY);
         strlcpy(s_text, (const char *)buf, sizeof s_text);
@@ -521,8 +833,38 @@ static int chr_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt 
         redraw();
         return 0;
     }
+    case CH_CARD: {
+        int slot;
+        static ui_card_t card;
+        if (!ui_parse_card((char *)buf, &slot, &card)) return BLE_ATT_ERR_UNLIKELY;
+        xSemaphoreTake(s_mx, portMAX_DELAY);
+        s_cards[slot] = card;
+        xSemaphoreGive(s_mx);
+        redraw();
+        return 0;
+    }
+    case CH_INFO: {
+        static ui_notif_t n;
+        static ui_music_t m;
+        static ui_weather_t w;
+        char k = ui_parse_info((char *)buf, &n, &m, &w);
+        if (!k) return BLE_ATT_ERR_UNLIKELY;
+        if (k == 'n' && !(s_telas & TELA_NOTIF)) return 0;   // notificacoes desligadas: ignora
+        xSemaphoreTake(s_mx, portMAX_DELAY);
+        if (k == 'n') s_notif = n;
+        else if (k == 'm') s_music = m;
+        else s_weather = w;
+        xSemaphoreGive(s_mx);
+        if (k == 'n') s_notif_until = esp_timer_get_time() + NOTIF_US;
+        redraw();
+        return 0;
+    }
     case CH_CMD:
         return handle_cmd((char *)buf, conn);
+    case CH_ANIM:
+        return anim_write(buf, len);
+    case CH_OTA:
+        return ota_write(buf, len);
     default:
         return BLE_ATT_ERR_UNLIKELY;
     }
@@ -540,6 +882,10 @@ static const struct ble_gatt_svc_def s_svcs[] = {
             { .uuid = &UUID_TEXT.u,   .access_cb = chr_access, .arg = (void *)(intptr_t)CH_TEXT,   .flags = WFLAGS },
             { .uuid = &UUID_CMD.u,    .access_cb = chr_access, .arg = (void *)(intptr_t)CH_CMD,    .flags = WFLAGS },
             { .uuid = &UUID_STATUS.u, .access_cb = chr_access, .arg = (void *)(intptr_t)CH_STATUS, .flags = RFLAGS },
+            { .uuid = &UUID_CARD.u,   .access_cb = chr_access, .arg = (void *)(intptr_t)CH_CARD,   .flags = WFLAGS },
+            { .uuid = &UUID_ANIM.u,   .access_cb = chr_access, .arg = (void *)(intptr_t)CH_ANIM,   .flags = WFLAGS },
+            { .uuid = &UUID_OTA.u,    .access_cb = chr_access, .arg = (void *)(intptr_t)CH_OTA,    .flags = WFLAGS },
+            { .uuid = &UUID_INFO.u,   .access_cb = chr_access, .arg = (void *)(intptr_t)CH_INFO,   .flags = WFLAGS },
             { 0 },
         },
     },
@@ -585,6 +931,10 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
         s_connected = false;
         s_secure = false;
         s_passkey_on = false;
+        xSemaphoreTake(s_mx, portMAX_DELAY);
+        memset(&s_music, 0, sizeof s_music);   // sem o PC nao ha como saber o que toca
+        xSemaphoreGive(s_mx);
+        s_notif_until = 0;
         advertise();
         redraw();
         return 0;
@@ -726,7 +1076,22 @@ void app_main(void)
 
     // 5. tela e Bluetooth por ultimo: tudo acima ja esta armado
     s_mx = xSemaphoreCreateMutex();
-    if (!s_mx) return;   // sem memoria: o periodo de teste volta ao de fabrica
+    s_anim_mx = xSemaphoreCreateMutex();
+    if (!s_mx || !s_anim_mx) return;   // sem memoria: o periodo de teste volta ao de fabrica
+
+    // configuracao salva (brilho, tempo por tela, telas ligadas, animacao escolhida)
+    char sel[8] = "m1";
+    if (s_nvs_ok) {
+        uint8_t v;
+        if (nvs_get_u8(s_nh, "bright", &v) == ESP_OK && v >= 5 && v <= 100) s_bright = v;
+        if (nvs_get_u8(s_nh, "rot", &v) == ESP_OK && v >= 3 && v <= 60) s_rot = v;
+        if (nvs_get_u8(s_nh, "telas", &v) == ESP_OK && v <= TELA_TODAS) s_telas = v;
+        size_t n = sizeof sel;
+        if (nvs_get_str(s_nh, "anim", sel, &n) != ESP_OK) strlcpy(sel, "m1", sizeof sel);
+    }
+    s_data = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, "spiffs");
+    storage_refresh();
+    if (!anim_select(sel)) anim_select("m1");
     if (xTaskCreate(screen_task, "screen", 4096, NULL, 2, &s_scr_task) != pdPASS) s_scr_task = NULL;
     ble_start();
 }

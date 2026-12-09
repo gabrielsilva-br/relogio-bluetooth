@@ -49,4 +49,5 @@ SOFTWARE.
 
 ----
 
-firmware/main/font8x8.h: font8x8_basic by Daniel Hepper (github.com/dhepper/font8x8), Public Domain.
+firmware/main/fonts.h: bitmaps generated from the Inter typeface, Copyright 2016-2023 The Inter Project Authors
+(github.com/rsms/inter), licensed under the SIL Open Font License 1.1: see firmware/main/fonts-OFL.txt.

@@ -1,39 +1,52 @@
-# Relogio-BT
+# Relógio BT
 
-Firmware só-Bluetooth para o relógio "Smart Weather Clock" modelo **SDC2** (ESP32-C2, tela ST7789 240×240).
+Transforma o relógio "Smart Weather Clock" modelo **SDC2** (ESP32-C2, tela 240×240) num aparelho só-Bluetooth,
+configurado por um app no Windows.
 
-- O **Wi-Fi nunca é ligado**. O relógio não acessa internet nem rede nenhuma.
-- Conversa só com um computador **pareado com senha** por Bluetooth Low Energy (o relógio mostra 6 dígitos, o PC digita).
-- A **hora vem do PC**, junto com mensagens e brilho.
-- Rede de segurança do [sdc2-desk-clock](https://github.com/andrewng77/sdc2-desk-clock): contador de travamentos
-  (3 → volta ao de fábrica), "alçapão" de tomada (ligar 3 vezes tirando antes de 10 s → volta ao de fábrica),
-  período de teste de 10 minutos e comando `voltar-fabrica` pelo Bluetooth.
+**Como é para usar:** ligue o relógio na tomada, instale o app, pareie pelo app e configure tudo pela janela.
+
+## O que tem
+
+- **Firmware** (`firmware/`): Wi-Fi sempre desligado; Bluetooth Low Energy com pareamento por código de 6 dígitos;
+  telas que alternam (relógio, clima, música tocando, animação, cartões com barras, mensagem) e notificações do
+  Windows por cima, por 10 segundos; fonte Inter com acentos; mascote original
+  **Bit** com 5 animações; animações suas enviadas pelo app; atualização do próprio firmware pelo Bluetooth.
+- **App do Windows** (`app/`): ícone na bandeja, janela com as abas Dispositivo, Telas, Cartões, Animações e Sobre;
+  pareamento pelo app; importação de GIF (converte e reduz sozinho); inicia com o Windows; instalador `.exe`.
+  O app lê a música do controle de mídia do Windows, as notificações da Central de Notificações (com permissão do
+  Windows e opção de privacidade) e o clima pela internet do PC (Open-Meteo, sem chave); o relógio só recebe o texto.
+
+## Segurança do aparelho
+
+Rede de segurança herdada do [sdc2-desk-clock](https://github.com/andrewng77/sdc2-desk-clock) (MIT):
+
+- 3 travamentos seguidos → volta para o outro programa guardado;
+- ligar 3 vezes tirando da tomada antes de 10 s → volta para o outro programa;
+- todo firmware novo entra em **teste de 10 minutos** e só fica se o app conectar, mandar a hora e ele rodar 1 minuto.
+
+O relógio guarda dois programas. No começo, o outro é o **firmware de fábrica**. Pelo app dá para **substituir o
+firmware de fábrica** (fica uma cópia deste no lugar): isso libera a área de dados para **gravar animações** (8
+posições de 256 KB que sobrevivem a falta de energia) e faz toda atualização ter a versão anterior de reserva. Depois
+disso, voltar ao firmware de fábrica só abrindo o aparelho e gravando o backup completo pela serial.
 
 ## Compilar
 
-O GitHub Actions compila a cada push (`.github/workflows/build.yml`, ESP-IDF 5.5.1) e confere tamanho e chip.
-O arquivo sai em **Actions → última execução → Artifacts → `SDC2_relogiobt_v0.1`**.
+O GitHub Actions faz tudo (`.github/workflows/build.yml`):
 
-## Instalar
+1. testa o desenho das telas no PC e compila o firmware (ESP-IDF 5.5.1) → artifact **firmware**;
+2. testa o app, abre a janela sem tela, empacota (PyInstaller) e gera o instalador (Inno Setup)
+   → artifact **Relogio-BT-Instalador**. O instalador já leva o firmware dentro, para atualizar o relógio pelo app.
 
-1. Volte o relógio ao firmware de fábrica (do firmware do mascote: `POST /safety/revert`).
-2. No painel de fábrica, em **Firmware Update**, envie `SDC2_relogiobt_v0.1.bin` (o nome tem que começar com `SDC2`).
-3. O relógio reinicia mostrando **"BT aguardando"** e **"teste 10min"**.
-4. Pareie em até 3 minutos: Windows → Configurações → Bluetooth e dispositivos → Adicionar dispositivo → Bluetooth →
-   **Relogio-BT** → digite os 6 dígitos que aparecem no relógio.
-5. `pip install bleak` e `python pc/relogio.py hora`. Depois de 1 minuto conectado com a hora enviada, o firmware
-   fica definitivo; senão volta sozinho ao de fábrica em 10 minutos.
+## Pastas
 
-## Usar
-
-```
-python pc/relogio.py hora
-python pc/relogio.py msg "Reuniao 14h"
-python pc/relogio.py brilho 40
-python pc/relogio.py ficar
-python pc/relogio.py voltar-fabrica
-```
+| Pasta | Conteúdo |
+|---|---|
+| `firmware/main/main.c` | segurança, Bluetooth, envio de animações, atualização, armazenamento |
+| `firmware/main/ui.c` | desenho das telas (C puro, testado no PC por `tools/preview.c`) |
+| `app/relogiobt/` | app: `janela.py` (interface), `dispositivo.py` (Bluetooth), `protocolo.py`, `animacao.py` |
+| `tools/` | `gen_fonts.py` (fonte Inter → `fonts.h`), `gen_mascote.py` (Bit → `mascote.h`), `preview.c` |
 
 ## Licença
 
-MIT. Partes derivadas do sdc2-desk-clock (MIT) e fonte font8x8 (domínio público): veja `LICENSE`.
+MIT. Partes do sdc2-desk-clock (MIT); fonte Inter (SIL OFL 1.1, `firmware/main/fonts-OFL.txt`). O mascote Bit é
+criação original deste projeto.
