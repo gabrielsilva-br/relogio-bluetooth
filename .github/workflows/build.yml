@@ -1,15 +1,22 @@
-name: Compilar firmware
+name: Compilar firmware e app
 
 on:
   push:
   workflow_dispatch:
 
 jobs:
-  build:
+  firmware:
     runs-on: ubuntu-latest
     container: espressif/idf:v5.5.1
     steps:
       - uses: actions/checkout@v4
+
+      - name: Testar as telas no PC (ui.c com avisos como erro)
+        shell: bash
+        run: |
+          if ! command -v gcc >/dev/null; then echo "gcc ausente no container: pulando"; exit 0; fi
+          gcc -std=c99 -O1 -Wall -Wextra -Werror tools/preview.c firmware/main/ui.c -lm -o /tmp/preview
+          cd /tmp && /tmp/preview
 
       - name: Compilar (ESP-IDF 5.5.1, esp32c2)
         shell: bash
@@ -19,23 +26,80 @@ jobs:
           idf.py set-target esp32c2
           idf.py build
 
-      - name: Conferir a imagem (tamanho, chip, sem credenciais)
+      - name: Conferir a imagem (tamanho, chip)
         shell: bash
         run: |
           . "$IDF_PATH/export.sh"
           cd firmware
           BIN=build/relogiobt.bin
+          VER=$(grep CONFIG_APP_PROJECT_VER= sdkconfig.defaults | cut -d'"' -f2)
           SIZE=$(stat -c %s "$BIN")
-          echo "tamanho: $SIZE bytes (limite 778240)"
+          echo "versao $VER, tamanho $SIZE bytes (limite 778240)"
           test "$SIZE" -le 778240
           esptool.py image_info --version 2 "$BIN" | tee info.txt
           grep -Eiq "chip id:? *12" info.txt
-          grep -Eiq "flash size:? *4MB" info.txt || echo "aviso: tamanho de flash nao encontrado no image_info"
           mkdir -p ../dist
-          cp "$BIN" ../dist/SDC2_relogiobt_v0.1.bin
-          sha256sum ../dist/SDC2_relogiobt_v0.1.bin | tee ../dist/SDC2_relogiobt_v0.1.bin.sha256
+          cp "$BIN" "../dist/SDC2_relogiobt_v$VER.bin"
+          cd ../dist && sha256sum *.bin | tee SHA256SUMS.txt
 
       - uses: actions/upload-artifact@v4
         with:
-          name: SDC2_relogiobt_v0.1
+          name: firmware
           path: dist/
+
+  app:
+    needs: firmware
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware
+          path: app/firmware
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependencias
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r app/requirements.txt pyinstaller pytest
+
+      - name: Testes
+        working-directory: app
+        run: python -m pytest -q testes
+
+      - name: Teste da janela (sem tela)
+        working-directory: app
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m relogiobt --teste
+
+      - name: Gerar o programa (PyInstaller)
+        working-directory: app
+        run: >
+          pyinstaller --noconfirm --windowed --name Relogio-BT
+          --icon recursos/icone.ico
+          --add-data "recursos;recursos"
+          --add-data "firmware;firmware"
+          --collect-submodules bleak
+          --collect-submodules winrt
+          --hidden-import psutil
+          --distpath ../dist --workpath ../build
+          relogio_bt.py
+
+      - name: Gerar o instalador (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          $ver = (Select-String -Path app/relogiobt/__init__.py -Pattern 'VERSAO = "(.+)"').Matches[0].Groups[1].Value
+          & $iscc "/DVERSAO=$ver" app/instalador/relogio-bt.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Relogio-BT-Instalador
+          path: dist/Relogio-BT-Instalador-*.exe
