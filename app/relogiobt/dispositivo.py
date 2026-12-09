@@ -58,6 +58,8 @@ class Dispositivo(QObject):
         self.musica = fontes.Musica()
         self.notif = fontes.Notificacoes()
         self._clima_cache = None     # (lat, lon, momento, dados)
+        self._sem_cache = False
+        self._falhas_cache = 0
         self._thread = threading.Thread(target=self._executar, name="bluetooth", daemon=True)
 
     # ------------------------------------------------------------------ chamado pela janela
@@ -105,8 +107,10 @@ class Dispositivo(QObject):
                     await self._esperar_pedidos(10)
                     continue
                 self.estado.emit(CONECTANDO)
-                # sem cache: o Windows guarda a lista de caracteristicas de versoes antigas do firmware
-                async with BleakClient(dev, timeout=20.0, winrt={"use_cached_services": False}) as c:
+                # O Windows guarda a lista de caracteristicas do relogio. Se ela estiver velha (de um firmware antigo),
+                # tenta uma vez sem o cache; se o Windows nao aceitar isso, volta ao normal.
+                opcoes = {"winrt": {"use_cached_services": False}} if self._sem_cache else {}
+                async with BleakClient(dev, timeout=20.0, **opcoes) as c:
                     self.cliente = c
                     await self._ler_status(c)
                     self.estado.emit(CONECTADO)
@@ -114,7 +118,15 @@ class Dispositivo(QObject):
                     await self._sessao(c)
             except Exception as e:
                 msg = str(e) or type(e).__name__
-                log.warning("bluetooth: %s", msg)
+                log.warning("bluetooth: %s%s", msg, " (sem cache)" if self._sem_cache else "")
+                if "was not found" in msg:
+                    self._falhas_cache += 1
+                    self._sem_cache = not self._sem_cache
+                    if self._falhas_cache == 4:
+                        self.aviso.emit("O Windows guardou informações antigas do relógio. Para corrigir: abra o Bluetooth "
+                                        "do Windows, remova o Relogio-BT e pareie de novo.")
+                elif self._sem_cache:
+                    self._sem_cache = False
                 if "radio" in msg.lower() or "turned off" in msg.lower() or "not available" in msg.lower():
                     self.estado.emit(SEM_BLUETOOTH)
                 await self._esperar_pedidos(5)
