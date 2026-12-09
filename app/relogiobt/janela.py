@@ -28,6 +28,7 @@ QPushButton {{ background: #2b2621; border: 1px solid #3a342e; border-radius: 8p
 QPushButton:hover {{ border-color: {LARANJA}; }}
 QPushButton:disabled {{ color: #6b645c; }}
 QPushButton#principal {{ background: {LARANJA}; color: #14120f; border: none; font-weight: 600; }}
+QPushButton#principal:disabled {{ background: #2b2621; color: #6b645c; }}
 QLineEdit, QPlainTextEdit, QSpinBox {{ background: #1c1915; border: 1px solid #3a342e; border-radius: 6px; padding: 5px; }}
 QProgressBar {{ background: #1c1915; border: none; border-radius: 4px; height: 8px; text-align: center; }}
 QProgressBar::chunk {{ background: {LARANJA}; border-radius: 4px; }}
@@ -100,6 +101,7 @@ class Janela(QMainWindow):
             area = QScrollArea()
             area.setWidgetResizable(True)
             area.setFrameShape(QFrame.NoFrame)
+            area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
             area.setWidget(f())
             self.paginas.addWidget(area)
         self.menu.setCurrentRow(0)

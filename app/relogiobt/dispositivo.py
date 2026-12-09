@@ -105,7 +105,8 @@ class Dispositivo(QObject):
                     await self._esperar_pedidos(10)
                     continue
                 self.estado.emit(CONECTANDO)
-                async with BleakClient(dev, timeout=20.0) as c:
+                # sem cache: o Windows guarda a lista de caracteristicas de versoes antigas do firmware
+                async with BleakClient(dev, timeout=20.0, winrt={"use_cached_services": False}) as c:
                     self.cliente = c
                     await self._ler_status(c)
                     self.estado.emit(CONECTADO)
