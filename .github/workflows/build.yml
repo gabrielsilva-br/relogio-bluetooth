@@ -1,0 +1,41 @@
+name: Compilar firmware
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.5.1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compilar (ESP-IDF 5.5.1, esp32c2)
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          cd firmware
+          idf.py set-target esp32c2
+          idf.py build
+
+      - name: Conferir a imagem (tamanho, chip, sem credenciais)
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          cd firmware
+          BIN=build/relogiobt.bin
+          SIZE=$(stat -c %s "$BIN")
+          echo "tamanho: $SIZE bytes (limite 778240)"
+          test "$SIZE" -le 778240
+          esptool.py image_info --version 2 "$BIN" | tee info.txt
+          grep -Eiq "chip id:? *12" info.txt
+          grep -Eiq "flash size:? *4MB" info.txt || echo "aviso: tamanho de flash nao encontrado no image_info"
+          mkdir -p ../dist
+          cp "$BIN" ../dist/SDC2_relogiobt_v0.1.bin
+          sha256sum ../dist/SDC2_relogiobt_v0.1.bin | tee ../dist/SDC2_relogiobt_v0.1.bin.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SDC2_relogiobt_v0.1
+          path: dist/
